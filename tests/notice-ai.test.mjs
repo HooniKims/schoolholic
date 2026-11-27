@@ -15,13 +15,11 @@ function loadTsModule(relativePath, overrides = {}) {
         },
     }).outputText;
     const cjsModule = { exports: {} };
-    const localLlm = overrides.localLlm ?? {
-        AVAILABLE_MODELS: [],
-        DEFAULT_MODEL: "gemma4:e4b",
-        LOCAL_LLM_CHAT_COMPLETIONS_ENDPOINT: "https://lm.alluser.kr/v1/chat/completions",
+    const realLocalLlm = relativePath === "lib/local-llm.ts" ? {} : loadTsModule("lib/local-llm.ts", { localLlm: {}, noticeContent: {} });
+    const testLocalLlm = { ...realLocalLlm, getLocalLlmApiKey: () => "test-key" };
+    const localLlm = overrides.localLlm ? { ...testLocalLlm, ...overrides.localLlm } : {
+        ...testLocalLlm,
         buildChatCompletionBody: (params) => params,
-        getLocalLlmApiKey: () => "test-key",
-        getModelOptionLabel: (model) => model.name,
     };
     const noticeContent = overrides.noticeContent ?? (
         relativePath === "lib/notice-content.ts"
@@ -642,15 +640,10 @@ test("summarizeNote retries with the default model when the selected model is un
     const calls = [];
     const { summarizeNote } = loadTsModule("lib/notice-ai.ts", {
         localLlm: {
-            AVAILABLE_MODELS: [],
-            DEFAULT_MODEL: "gemma4:e2b",
-            LOCAL_LLM_CHAT_COMPLETIONS_ENDPOINT: "https://lm.alluser.kr/v1/chat/completions",
             buildChatCompletionBody: ({ modelId, ...params }) => ({
                 ...params,
                 model: modelId === "gemma4:e4b" ? "google/gemma-4-e4b" : "google/gemma-4-e2b",
             }),
-            getLocalLlmApiKey: () => "test-key",
-            getModelOptionLabel: (model) => model.name,
         },
         fetch: async (url, request) => {
             calls.push({ url, request });
@@ -687,4 +680,137 @@ test("summarizeNote retries with the default model when the selected model is un
     assert.equal(JSON.parse(calls[0].request.body).model, "google/gemma-4-e4b");
     assert.equal(JSON.parse(calls[1].request.body).model, "google/gemma-4-e2b");
     assert.equal(result, "📌 내일 5월 3일 금요일 2시에 받아쓰기 10급 시험을 볼 예정입니다. 가정에서 연습할 수 있도록 확인해 주시기 바랍니다.");
+});
+
+test("summarizeNote sends Upstage requests through the /api/llm proxy with the Firebase ID token", async () => {
+    const calls = [];
+    const { summarizeNote } = loadTsModule("lib/notice-ai.ts", {
+        localLlm: {},
+        fetch: async (url, request) => {
+            calls.push({ url, request });
+            return {
+                ok: true,
+                json: async () => ({
+                    choices: [{ message: { content: "🎒 내일은 체육복을 입고 등교할 수 있도록 지도해 주시기 바랍니다." } }],
+                }),
+            };
+        },
+    });
+
+    await summarizeNote("내일 체육복.", new Date("2026-04-29T00:00:00+09:00"), undefined, {
+        getIdToken: async () => "id-token",
+    });
+
+    assert.equal(calls[0].url, "/api/llm");
+    assert.equal(calls[0].request.headers.Authorization, "Bearer id-token");
+    assert.equal(calls[0].request.headers["X-API-Key"], undefined);
+    assert.equal(JSON.parse(calls[0].request.body).model, "solar-mini-4-5-preview");
+});
+
+test("summarizeNote falls back to local Gemma 4 E2B when Upstage fails", async () => {
+    const calls = [];
+    const fallbacks = [];
+    const { summarizeNote } = loadTsModule("lib/notice-ai.ts", {
+        localLlm: {},
+        fetch: async (url, request) => {
+            calls.push({ url, request });
+            if (calls.length === 1) {
+                return {
+                    ok: false,
+                    status: 502,
+                    json: async () => ({ error: "Upstage API 요청에 실패했습니다. (429)", code: "provider_error", providerStatus: 429 }),
+                };
+            }
+            return {
+                ok: true,
+                json: async () => ({
+                    choices: [{ message: { content: "🎒 내일은 체육복을 입고 등교할 수 있도록 지도해 주시기 바랍니다." } }],
+                }),
+            };
+        },
+    });
+
+    const result = await summarizeNote("내일 체육복.", new Date("2026-04-29T00:00:00+09:00"), "upstage:solar-mini-4-5-preview", {
+        onModelFallback: (info) => fallbacks.push(info),
+    });
+
+    assert.equal(JSON.parse(calls[0].request.body).model, "solar-mini-4-5-preview");
+    assert.equal(JSON.parse(calls[1].request.body).model, "google/gemma-4-e2b");
+    assert.deepEqual(JSON.parse(JSON.stringify(fallbacks)), [
+        { from: "upstage:solar-mini-4-5-preview", to: "gemma4:e2b", reason: "사용 한도 초과(429)" },
+    ]);
+    assert.equal(result, "🎒 내일은 체육복을 입고 등교할 수 있도록 지도해 주시기 바랍니다.");
+});
+
+test("summarizeNote does not fall back when the app login is rejected", async () => {
+    const calls = [];
+    const { summarizeNote } = loadTsModule("lib/notice-ai.ts", {
+        localLlm: {},
+        fetch: async (url, request) => {
+            calls.push({ url, request });
+            return {
+                ok: false,
+                status: 401,
+                json: async () => ({ error: "로그인 정보가 만료되었습니다. 다시 로그인해주세요.", code: "app_auth" }),
+            };
+        },
+    });
+
+    await assert.rejects(
+        summarizeNote("내일 체육복.", new Date("2026-04-29T00:00:00+09:00"), "upstage:solar-mini-4-5-preview"),
+        /로그인 정보가 만료/
+    );
+    assert.equal(calls.length, 1);
+});
+
+test("summarizeNote calls LM Studio directly from the browser for local models", async () => {
+    const calls = [];
+    const { summarizeNote } = loadTsModule("lib/notice-ai.ts", {
+        localLlm: { getLocalLlmApiKey: () => "local-key" },
+        fetch: async (url, request) => {
+            calls.push({ url, request });
+            return {
+                ok: true,
+                json: async () => ({
+                    choices: [{ message: { content: "🎒 내일은 체육복을 입고 등교할 수 있도록 지도해 주시기 바랍니다." } }],
+                }),
+            };
+        },
+    });
+
+    await summarizeNote("내일 체육복.", new Date("2026-04-29T00:00:00+09:00"), "gemma4:e4b", {
+        getIdToken: async () => "id-token",
+    });
+
+    assert.equal(calls[0].url, "https://lm.alluser.kr/v1/chat/completions");
+    assert.equal(calls[0].request.headers["X-API-Key"], "local-key");
+    assert.equal(calls[0].request.headers.Authorization, undefined);
+});
+
+test("summarizeNote falls back to local when the Upstage proxy is cut off without a JSON body", async () => {
+    const calls = [];
+    const fallbacks = [];
+    const { summarizeNote } = loadTsModule("lib/notice-ai.ts", {
+        localLlm: { getLocalLlmApiKey: () => "local-key" },
+        fetch: async (url, request) => {
+            calls.push({ url, request });
+            if (calls.length === 1) {
+                return { ok: false, status: 502, json: async () => { throw new Error("not json"); } };
+            }
+            return {
+                ok: true,
+                json: async () => ({
+                    choices: [{ message: { content: "🎒 내일은 체육복을 입고 등교할 수 있도록 지도해 주시기 바랍니다." } }],
+                }),
+            };
+        },
+    });
+
+    await summarizeNote("내일 체육복.", new Date("2026-04-29T00:00:00+09:00"), undefined, {
+        onModelFallback: (info) => fallbacks.push(info),
+    });
+
+    assert.equal(calls[0].url, "/api/llm");
+    assert.equal(calls[1].url, "https://lm.alluser.kr/v1/chat/completions");
+    assert.equal(fallbacks.length, 1);
 });

@@ -6,7 +6,7 @@
 - **Firebase**: Firestore (알림장 & 상담 예약 데이터) + Authentication (이메일/비밀번호 + Google 로그인)
   - 기존 데이터베이스 구조와 문서를 그대로 유지 (데이터 손실 없음)
   - 알림장(`notes`), 교사정보(`teachers`), 상담슬롯(`availableSlots`), 예약정보(`reservations`), 사용자(`users`) 컬렉션 공존
-- **AI**: 로컬 LLM (LM Studio via lm.alluser.kr, 브라우저 직접 호출)
+- **AI**: Upstage Solar Mini 4.5 Preview 기본(서버 프록시 `/api/llm`) + 실패 시 로컬 LLM(LM Studio via lm.alluser.kr, 브라우저 직접 호출)
 - **디자인/UI**: 
   - 기본 폰트: 가독성을 높인 **Pretendard** 적용
   - 다크 테마 기반 글래스모피즘(Glassmorphism)
@@ -246,3 +246,9 @@
   - [x] 실제 로컬 모델 반복 검증: `gemma4:e4b`, `gemma4:e2b`, `lmstudio:gemma-4-26b-a4b-it-q4ks` 각각 10회씩 총 30회 실행, 실패 0건 확인
   - [x] `npm test`, `npm run lint`, `npx tsc --noEmit`, `npm run build` 검증 완료
   - [x] GitHub 업로드 전 임시 반복검증 스크립트 및 로그성 파일은 저장소에 남기지 않도록 정리
+- [x] AI 사용 설정을 상담기록(sangdamgirok) 최신 구성과 동일하게 변경 - 2026-11-27
+  - [x] 기본 모델을 Upstage Solar Mini 4.5 Preview로 변경, Upstage 공급자 오류 시 로컬 Gemma 4 E2B로 한 번 자동 전환하고 화면에 안내
+  - [x] 모델 목록을 Solar Mini / Gemma 4 12B IT / E4B / E2B로 통일 (예전 `lmstudio:google-gemma-4-12b`는 12B IT로 매핑)
+  - [x] Upstage는 Firebase ID 토큰을 검증하는 서버 프록시 `app/api/llm/route.ts`로 호출(서버 환경변수 `UPSTAGE_API_KEY`)
+  - [x] Netlify 함수 리전(us-east-2)을 무료 플랜에서 서울로 바꿀 수 없어, 로컬 LM Studio는 기존처럼 브라우저 직접 호출 유지
+  - [x] 테스트 갱신: 모델 목록, 프록시 호출, Upstage→로컬 전환, 앱 로그인 오류 시 전환하지 않음

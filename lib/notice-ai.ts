@@ -1,22 +1,44 @@
 import {
     AVAILABLE_MODELS,
     DEFAULT_MODEL,
+    FALLBACK_LOCAL_MODEL,
+    LLM_PROXY_ENDPOINT,
     LOCAL_LLM_CHAT_COMPLETIONS_ENDPOINT,
-    buildChatCompletionBody,
     getLocalLlmApiKey,
+    LlmRequestError,
+    buildChatCompletionBody,
+    describeFallbackReason,
+    getFallbackNotice,
+    getLocalModelConfig,
     getModelOptionLabel,
+    isExternalModel,
+    shouldFallbackToLocal,
+    type LlmErrorCode,
 } from "./local-llm";
 import { sanitizeNoticeContent } from "./notice-content";
 
-export { AVAILABLE_MODELS, DEFAULT_MODEL, getModelOptionLabel };
+export { AVAILABLE_MODELS, DEFAULT_MODEL, getFallbackNotice, getModelOptionLabel };
+
+export type ModelFallbackInfo = {
+    from: string;
+    to: string;
+    reason: string;
+};
 
 type SummarizeNoteOptions = {
     includeEnglishTranslation?: boolean;
+    /** 로그인한 사용자의 Firebase ID 토큰. 서버 프록시(/api/llm)가 검증합니다. */
+    getIdToken?: () => Promise<string>;
+    /** Upstage 실패로 로컬 모델이 대신 작성했을 때 호출됩니다. */
+    onModelFallback?: (info: ModelFallbackInfo) => void;
 };
 
 const EMOJI_PATTERN = /[\u{1F300}-\u{1FAFF}]/u;
 const LEADING_EMOJI_PATTERN = /^\s*([\u{1F300}-\u{1FAFF}])\s*/u;
 const QUESTION_MARK_NOISE_PATTERN = /(?:\?[\s?.!,:;]*){3,}/;
+
+// summarizeNote 한 번 동안 쓰는 ID 토큰 (요청마다 다시 받지 않도록 보관)
+let currentIdToken = "";
 
 async function callLocalLlmAPI(
     systemMessage: string,
@@ -24,37 +46,91 @@ async function callLocalLlmAPI(
     model?: string,
     options: { temperature?: number; maxTokens?: number } = {}
 ): Promise<string> {
-    const apiKey = getLocalLlmApiKey();
     const { temperature = 0.2, maxTokens } = options;
+    const modelConfig = getLocalModelConfig(model);
+    const isUpstage = modelConfig.provider === "upstage";
+    const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+    };
 
-    const res = await fetch(LOCAL_LLM_CHAT_COMPLETIONS_ENDPOINT, {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-            "X-API-Key": apiKey,
-        },
-        body: JSON.stringify(buildChatCompletionBody({
-            systemMessage,
-            userPrompt,
-            modelId: model || DEFAULT_MODEL,
-            temperature,
-            maxTokens,
-        })),
-    });
+    // Upstage → 서버 프록시(키는 서버에만), 로컬 → 브라우저에서 LM Studio 직접 호출
+    if (isUpstage) {
+        if (currentIdToken) {
+            headers.Authorization = `Bearer ${currentIdToken}`;
+        }
+    } else {
+        const apiKey = getLocalLlmApiKey();
+        if (!apiKey) {
+            throw new LlmRequestError(
+                "로컬 LLM API 키가 설정되지 않았습니다. NEXT_PUBLIC_LOCAL_LLM_API_KEY를 설정해주세요.",
+                { code: "provider_not_configured", provider: "local" }
+            );
+        }
+        headers["X-API-Key"] = apiKey;
+    }
+
+    let res: Response;
+    try {
+        res = await fetch(isUpstage ? LLM_PROXY_ENDPOINT : LOCAL_LLM_CHAT_COMPLETIONS_ENDPOINT, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(buildChatCompletionBody({
+                systemMessage,
+                userPrompt,
+                modelId: modelConfig.id,
+                temperature,
+                maxTokens,
+            })),
+        });
+    } catch (error) {
+        throw new LlmRequestError(`${isUpstage ? "AI 서버" : "로컬 LLM 서버"}에 연결할 수 없습니다. (${getErrorMessage(error)})`, {
+            code: "provider_unavailable",
+            provider: modelConfig.provider,
+        });
+    }
 
     if (!res.ok) {
         let errorMessage = `서버 오류 (${res.status})`;
+        let code: LlmErrorCode = "unknown";
+        let providerStatus: number | undefined;
         try {
             const errorData = await res.json();
-            errorMessage = errorData.error || errorMessage;
+            if (typeof errorData.error === "string") {
+                errorMessage = errorData.error;
+            } else if (typeof errorData.error?.message === "string") {
+                errorMessage = errorData.error.message;
+            } else if (typeof errorData.message === "string") {
+                errorMessage = errorData.message;
+            }
+            if (typeof errorData.code === "string") code = errorData.code as LlmErrorCode;
+            if (typeof errorData.providerStatus === "number") providerStatus = errorData.providerStatus;
         } catch {
             // ignore malformed error body
         }
-        throw new Error(errorMessage);
+        // 프록시가 code 없이 5xx로 끊긴 경우(예: 호스팅 함수 시간 제한)도 공급자 오류로 봅니다.
+        if (isUpstage && code === "unknown" && res.status >= 500) {
+            code = "provider_unavailable";
+        }
+        throw new LlmRequestError(errorMessage, {
+            code,
+            provider: modelConfig.provider,
+            status: res.status,
+            providerStatus,
+        });
     }
 
-    const data = await res.json();
-    return data.choices?.[0]?.message?.content || "";
+    let data: { choices?: { message?: { content?: unknown } }[] };
+    try {
+        data = await res.json();
+    } catch {
+        throw new LlmRequestError("AI 응답 형식이 올바르지 않습니다.", {
+            code: "provider_error",
+            provider: modelConfig.provider,
+            status: res.status,
+        });
+    }
+    const content = data.choices?.[0]?.message?.content;
+    return typeof content === "string" ? content : "";
 }
 
 function endsWithCompleteSentence(text: string): boolean {
@@ -84,7 +160,10 @@ async function generateWithRetry(params: {
     );
 
     if (!content.trim()) {
-        throw new Error("AI 응답이 비어있습니다.");
+        throw new LlmRequestError("AI 응답이 비어있습니다.", {
+            code: "empty_response",
+            provider: getLocalModelConfig(params.model).provider,
+        });
     }
 
     const maxRetries = 2;
@@ -409,7 +488,17 @@ function getErrorMessage(error: unknown): string {
 }
 
 function isRecoverableLocalLlmError(error: unknown): boolean {
-    return /model\s+unloaded|model\s+not\s+found|server\s+오류\s*\(5\d\d\)|fetch\s+failed|network/i.test(getErrorMessage(error));
+    if (error instanceof Error && error.name === "LlmRequestError") {
+        const llmError = error as LlmRequestError;
+        if (llmError.provider !== "local") {
+            return false;
+        }
+        if (llmError.code === "provider_unavailable" || llmError.code === "provider_timeout") {
+            return true;
+        }
+    }
+
+    return /model\s+unloaded|model\s+not\s+found|(?:server|서버)\s+오류\s*\(5\d\d\)|fetch\s+failed|failed\s+to\s+fetch|network/i.test(getErrorMessage(error));
 }
 
 function buildOutputFormatInstruction(includeEnglishTranslation?: boolean): string[] {
@@ -433,11 +522,7 @@ export async function summarizeNote(
         return "";
     }
 
-    if (!getLocalLlmApiKey()) {
-        throw new Error(
-            "로컬 LLM API 키가 설정되지 않았습니다. .env.local 파일에서 NEXT_PUBLIC_LOCAL_LLM_API_KEY를 설정해주세요."
-        );
-    }
+    currentIdToken = options.getIdToken ? await options.getIdToken() : "";
 
     const systemMessage = [
         "당신은 초등학교 알림장 문장을 학부모용 가정통신문 문체로 다듬는 보조자입니다.",
@@ -627,21 +712,34 @@ export async function summarizeNote(
         return combinedResult;
     }
 
-    const selectedModel = model || DEFAULT_MODEL;
+    // 모르는 ID·예전 ID를 실제 호출 모델 ID로 바꿔 호출 공급자와 전환 판단이 같은 모델을 가리키게 합니다.
+    const selectedModel = getLocalModelConfig(model).id;
 
     try {
         return await generateNoticeResult(selectedModel);
     } catch (error) {
-        if (selectedModel !== DEFAULT_MODEL && isRecoverableLocalLlmError(error)) {
+        // Upstage 공급자 오류 → 로컬 E2B로 한 번 전환 (로컬 실패는 Upstage로 넘기지 않음)
+        const upstageFallback = shouldFallbackToLocal(error, selectedModel);
+        const localFallback = !isExternalModel(selectedModel) &&
+            selectedModel !== FALLBACK_LOCAL_MODEL &&
+            isRecoverableLocalLlmError(error);
+
+        if (upstageFallback || localFallback) {
+            const reason = upstageFallback ? describeFallbackReason(error) : getErrorMessage(error);
+            console.warn(`[모델 전환] ${selectedModel} 실패(${reason}) → ${FALLBACK_LOCAL_MODEL}`);
             try {
-                return await generateNoticeResult(DEFAULT_MODEL);
-            } catch (defaultModelError) {
-                if (isRecoverableLocalLlmError(defaultModelError)) {
+                const result = await generateNoticeResult(FALLBACK_LOCAL_MODEL);
+                if (upstageFallback) {
+                    options.onModelFallback?.({ from: selectedModel, to: FALLBACK_LOCAL_MODEL, reason });
+                }
+                return result;
+            } catch (fallbackModelError) {
+                if (isRecoverableLocalLlmError(fallbackModelError)) {
                     return sanitizeNoticeContent(buildFallbackNoticeText(text));
                 }
 
-                console.error("Local LLM default model fallback error:", defaultModelError);
-                throw defaultModelError;
+                console.error("Local LLM fallback model error:", fallbackModelError);
+                throw fallbackModelError;
             }
         }
 

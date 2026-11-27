@@ -7,7 +7,7 @@ import { ko } from 'date-fns/locale';
 import { Sparkles, Save, Trash2, Loader2, List, X, CheckSquare, Square, ArrowLeft } from 'lucide-react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { summarizeNote, AVAILABLE_MODELS, DEFAULT_MODEL, getModelOptionLabel } from '@/lib/notice-ai';
+import { summarizeNote, AVAILABLE_MODELS, DEFAULT_MODEL, getFallbackNotice, getModelOptionLabel } from '@/lib/notice-ai';
 import { saveNote, getNoteByDate, deleteNote, getAllNotes } from '@/lib/notice-firebase';
 import { useAuth } from '@/components/AuthContext';
 import { NoticePlainText } from '@/components/NoticePlainText';
@@ -81,12 +81,17 @@ export default function NoticeTeacherPage() {
         setStatusMsg(t('aiProcessing'));
 
         try {
+            let fallbackNotice = '';
             const result = await summarizeNote(note, date, selectedModel, {
                 includeEnglishTranslation,
+                getIdToken: () => user!.getIdToken(),
+                onModelFallback: ({ to, reason }) => {
+                    fallbackNotice = getFallbackNotice(to, reason);
+                },
             });
             setSummary(result);
             setIsEditingSummary(false);
-            setStatusMsg(t('aiCompleted'));
+            setStatusMsg(fallbackNotice ? `${t('aiCompleted')} ${fallbackNotice}` : t('aiCompleted'));
         } catch (err) {
             console.error(err);
             setStatusMsg(t('aiError'));
